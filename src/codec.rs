@@ -4,6 +4,10 @@
 //! The writer is quick rather than small: transparent palette entries first (short tRNS), the
 //! smallest bit depth the palette allows, and the best of a few row-filter strategies at a middling
 //! deflate level. Its sizes rank candidates; the file that ships goes through `optimize` (oxipng).
+//!
+//! A file that carries an `eXIf` chunk with an orientation is decoded already turned to how a
+//! viewer shows it (as JPEG input is, for `jpeg::photo_webp` and the AVIF equivalent): the writer
+//! never adds that chunk back, so every output already has the right pixels.
 
 use std::io::Cursor;
 
@@ -18,8 +22,9 @@ pub struct Bitmap {
     pub height: usize,
 }
 
-/// Any PNG as 8-bit RGBA. Color-space chunks (gAMA, iCCP, ...) are ignored, as the benchmark does:
-/// the pixel values are scored as they are, and `compress` gives its output the same chunks.
+/// Any PNG as 8-bit RGBA, turned as its `eXIf` orientation says (if any). Color-space chunks
+/// (gAMA, iCCP, ...) are ignored, as the benchmark does: the pixel values are scored as they are,
+/// and `compress` gives its output the same chunks.
 pub fn decode(bytes: &[u8]) -> Result<Bitmap, Error> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -27,7 +32,54 @@ pub fn decode(bytes: &[u8]) -> Result<Bitmap, Error> {
     let mut buf = vec![0; reader.output_buffer_size().ok_or("image too large")?];
     let info = reader.next_frame(&mut buf)?;
     let pixels = rgba_of(&buf[..info.buffer_size()], info.color_type)?;
-    Ok(Bitmap { pixels, width: info.width as usize, height: info.height as usize })
+    let orientation = reader.info().exif_metadata.as_deref().and_then(exif_orientation).unwrap_or(1);
+    let (pixels, width, height) = oriented(pixels, info.width as usize, info.height as usize, orientation);
+    Ok(Bitmap { pixels, width, height })
+}
+
+/// The orientation tag (0x0112) in IFD0 of EXIF data starting at its TIFF header.
+pub(crate) fn exif_orientation(tiff: &[u8]) -> Option<u16> {
+    let big = match tiff.get(..2)? {
+        b"MM" => true,
+        b"II" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| tiff.get(at..at + 2).map(|b| if big { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) });
+    let u32_at =
+        |at: usize| tiff.get(at..at + 4).map(|b| if big { u32::from_be_bytes(b.try_into().unwrap()) } else { u32::from_le_bytes(b.try_into().unwrap()) });
+    let ifd = u32_at(4)? as usize;
+    (0..u16_at(ifd)? as usize)
+        .map(|i| ifd + 2 + i * 12)
+        .find(|&entry| u16_at(entry) == Some(0x0112))
+        .and_then(|entry| u16_at(entry + 8))
+        .filter(|o| (1..=8).contains(o))
+}
+
+/// A photo's pixels as viewers show them: turned and flipped as its EXIF orientation says (1-8),
+/// with the width and height that come out.
+pub(crate) fn oriented(pixels: Vec<RGBA>, w: usize, h: usize, orientation: u16) -> (Vec<RGBA>, usize, usize) {
+    // the stored pixel each shown one comes from; 5-8 swap the sides
+    let from = |x: usize, y: usize| match orientation {
+        2 => (w - 1 - x, y),
+        3 => (w - 1 - x, h - 1 - y),
+        4 => (x, h - 1 - y),
+        5 => (y, x),
+        6 => (y, h - 1 - x),
+        7 => (w - 1 - y, h - 1 - x),
+        8 => (w - 1 - y, x),
+        _ => (x, y),
+    };
+    if !(2..=8).contains(&orientation) {
+        return (pixels, w, h);
+    }
+    let (sw, sh) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let shown = (0..sw * sh)
+        .map(|i| {
+            let (x, y) = from(i % sw, i / sw);
+            pixels[y * w + x]
+        })
+        .collect();
+    (shown, sw, sh)
 }
 
 /// A decoded frame's samples (8-bit, palettes expanded) as RGBA.
@@ -278,5 +330,59 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
         b
     } else {
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 26-byte EXIF payload (TIFF header onward, no "Exif\0\0" prefix) holding only `orientation`.
+    fn orientation_tiff(orientation: u16) -> Vec<u8> {
+        let mut tiff = b"MM\0\x2a\0\0\0\x08".to_vec(); // big-endian TIFF, IFD0 right after
+        tiff.extend_from_slice(&1u16.to_be_bytes()); // one entry:
+        tiff.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1]); // orientation, SHORT, one value
+        tiff.extend_from_slice(&orientation.to_be_bytes());
+        tiff.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // value padding, no next IFD
+        tiff
+    }
+
+    #[test]
+    fn reads_an_orientation() {
+        assert_eq!(exif_orientation(&orientation_tiff(6)), Some(6));
+        assert_eq!(exif_orientation(b"nope"), None);
+    }
+
+    #[test]
+    fn turns_as_the_orientation_says() {
+        // 3 × 2: a b c / d e f
+        let px = |v: u8| RGBA::new(v, 0, 0, 255);
+        let pixels: Vec<RGBA> = (1..=6).map(px).collect();
+        let shown = |o| {
+            let (p, w, h) = oriented(pixels.clone(), 3, 2, o);
+            (p.iter().map(|p| p.r).collect::<Vec<_>>(), w, h)
+        };
+        assert_eq!(shown(1), (vec![1, 2, 3, 4, 5, 6], 3, 2));
+        assert_eq!(shown(6), (vec![4, 1, 5, 2, 6, 3], 2, 3));
+    }
+
+    #[test]
+    fn decodes_untouched_without_exif() {
+        let pixels: Vec<RGBA> = (1..=6).map(|v| RGBA::new(v, 0, 0, 255)).collect();
+        let png = encode_rgba(&pixels, 3, 2);
+        let decoded = decode(&png).unwrap();
+        assert_eq!((decoded.width, decoded.height), (3, 2));
+        assert_eq!(decoded.pixels, pixels);
+    }
+
+    #[test]
+    fn decodes_turned_by_its_exif_orientation() {
+        let pixels: Vec<RGBA> = (1..=6).map(|v| RGBA::new(v, 0, 0, 255)).collect(); // 3x2: a b c / d e f
+        let png = encode_rgba(&pixels, 3, 2);
+        let mut exif_chunk = Vec::new();
+        chunk(&mut exif_chunk, b"eXIf", &orientation_tiff(6));
+        let decoded = decode(&with_chunks(&png, &exif_chunk)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 3));
+        assert_eq!(decoded.pixels.iter().map(|p| p.r).collect::<Vec<_>>(), vec![4, 1, 5, 2, 6, 3]);
     }
 }

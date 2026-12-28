@@ -22,7 +22,7 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
-use crate::codec::Error;
+use crate::codec::{exif_orientation, Error};
 use crate::par;
 use crate::quality::{self, Tried};
 use crate::search::{Scorer, AUTO_CAP};
@@ -185,24 +185,6 @@ pub fn compress_jpeg(input: &[u8], settings: &Settings) -> Result<CompressedJpeg
     })
 }
 
-/// The orientation tag (0x0112) in IFD0 of EXIF data starting at its TIFF header.
-fn exif_orientation(tiff: &[u8]) -> Option<u16> {
-    let big = match tiff.get(..2)? {
-        b"MM" => true,
-        b"II" => false,
-        _ => return None,
-    };
-    let u16_at = |at: usize| tiff.get(at..at + 2).map(|b| if big { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) });
-    let u32_at =
-        |at: usize| tiff.get(at..at + 4).map(|b| if big { u32::from_be_bytes(b.try_into().unwrap()) } else { u32::from_le_bytes(b.try_into().unwrap()) });
-    let ifd = u32_at(4)? as usize;
-    (0..u16_at(ifd)? as usize)
-        .map(|i| ifd + 2 + i * 12)
-        .find(|&entry| u16_at(entry) == Some(0x0112))
-        .and_then(|entry| u16_at(entry + 8))
-        .filter(|o| (1..=8).contains(o))
-}
-
 /// An EXIF APP1 payload holding only an orientation.
 fn orientation_exif(orientation: u16) -> Vec<u8> {
     let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08".to_vec(); // big-endian TIFF, IFD0 right after
@@ -220,31 +202,9 @@ pub(crate) fn auto_target(w: usize, h: usize) -> f64 {
 }
 
 /// A photo's pixels as viewers show them: turned and flipped as its EXIF orientation says (1-8),
-/// with the width and height that come out.
-pub fn oriented(pixels: Vec<RGBA>, w: usize, h: usize, orientation: u16) -> (Vec<RGBA>, usize, usize) {
-    // the stored pixel each shown one comes from; 5-8 swap the sides
-    let from = |x: usize, y: usize| match orientation {
-        2 => (w - 1 - x, y),
-        3 => (w - 1 - x, h - 1 - y),
-        4 => (x, h - 1 - y),
-        5 => (y, x),
-        6 => (y, h - 1 - x),
-        7 => (w - 1 - y, h - 1 - x),
-        8 => (w - 1 - y, x),
-        _ => (x, y),
-    };
-    if !(2..=8).contains(&orientation) {
-        return (pixels, w, h);
-    }
-    let (sw, sh) = if orientation >= 5 { (h, w) } else { (w, h) };
-    let shown = (0..sw * sh)
-        .map(|i| {
-            let (x, y) = from(i % sw, i / sw);
-            pixels[y * w + x]
-        })
-        .collect();
-    (shown, sw, sh)
-}
+/// with the width and height that come out. PNG decoding (codec.rs) turns its own pixels the same
+/// way, so this lives in codec.rs; re-exported here for `photo_webp` and the AVIF equivalent.
+pub use crate::codec::oriented;
 
 /// Whether an ICC profile is sRGB's: its description says so (the profile cameras, editors and
 /// Wikimedia embed: "sRGB IEC61966-2.1" and the like). Viewers show an untagged JPEG as sRGB.
